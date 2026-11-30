@@ -1,5 +1,7 @@
 # readonly-sql-mcp
 
+[![ci](https://github.com/andrew-myers-collab/readonly-sql-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/andrew-myers-collab/readonly-sql-mcp/actions/workflows/ci.yml)
+
 An AI model that can query a database is useful, and an AI model that can write to one is a risk. A prompt
 injection, a confused plan, or a plain mistake can turn "show me last month's orders" into `DELETE`. This
 project is a small Model Context Protocol (MCP) server that gives a model read access to SQL and nothing more.
