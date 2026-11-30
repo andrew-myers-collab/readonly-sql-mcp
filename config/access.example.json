@@ -1,0 +1,22 @@
+{
+  "roles": {
+    "admin": {
+      "tables": "*"
+    },
+    "analyst": {
+      "tables": ["customers", "orders", "order_lines", "products", "order_totals"],
+      "masks": {"customers.name": "null"},
+      "rate_per_minute": 60
+    },
+    "catalog": {
+      "tables": ["products"],
+      "masks": {"products.unit_price": "deny"},
+      "rate_per_minute": 10
+    }
+  },
+  "tokens": [
+    {"name": "admin-laptop", "role": "admin", "sha256": "9c1e56ad3e400bfc63c348422972971bcb6a803b38f3254972837d93063d893f"},
+    {"name": "report-bot", "role": "analyst", "sha256": "4fa081c78f39fc52e9500fd247621f5f96fd73a667f9627ff11e4e8b3ea1b442"},
+    {"name": "price-widget", "role": "catalog", "sha256": "a96a2dfd692ae46341ca79e4334c056de03484bb536a25a61b44247e7be4270c", "rate_per_minute": 5}
+  ]
+}

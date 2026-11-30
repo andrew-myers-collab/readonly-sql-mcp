@@ -53,7 +53,8 @@ class ToolTests(unittest.TestCase):
             async with Client(self.mcp) as client:
                 return await client.list_tools()
         names = sorted(t.name for t in asyncio.run(go()).tools)
-        self.assertEqual(names, ["describe_table", "list_tables", "run_select"])
+        self.assertEqual(names, ["describe_table", "explain_query", "list_tables", "run_select",
+                                 "sample_rows"])
 
     def test_happy_path(self):
         res = self.call("list_tables")

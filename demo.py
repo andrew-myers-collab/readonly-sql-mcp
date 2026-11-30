@@ -1,5 +1,5 @@
 """One-command demo: build the synthetic database, start the server on a free
-port, then act as an AI client over real HTTP with a bearer token.
+port, then act as AI clients over real HTTP, each with its own bearer token.
 
     python demo.py
 """
@@ -9,8 +9,10 @@ import json
 import logging
 import secrets
 import socket
+import tempfile
 import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx2  # installed with mcp
@@ -18,6 +20,8 @@ import uvicorn  # installed with mcp
 from mcp import Client  # pip install mcp
 from mcp.client.streamable_http import streamable_http_client
 
+from readonly_sql_mcp import audit_summary
+from readonly_sql_mcp.access import hash_token
 from readonly_sql_mcp.server import Settings, build_http_app
 from scripts.make_demo_db import build
 
@@ -31,6 +35,18 @@ def start_server(settings):
     while not server.started:
         time.sleep(0.05)
     return server
+
+
+def make_access_file(folder):
+    """Copy the roles from config/access.example.json and give each role a new random token."""
+    example = json.loads((HERE / "config" / "access.example.json").read_text(encoding="utf-8"))
+    tokens = {role: secrets.token_urlsafe(24) for role in example["roles"]}
+    example["tokens"] = [{"name": f"demo-{role}", "role": role, "sha256": hash_token(tok)}
+                         for role, tok in tokens.items()]
+    example["tokens"][-1]["rate_per_minute"] = 5  # demo-catalog
+    path = Path(folder) / "access.json"
+    path.write_text(json.dumps(example, indent=1), encoding="utf-8")
+    return path, tokens
 
 
 def show(title, result):
@@ -48,33 +64,83 @@ def show(title, result):
             for row in data["rows"]:
                 print("  ", row)
             print("   truncated:", data["truncated"])
+        elif isinstance(data, dict) and "plan" in data:
+            for step in data["plan"]:
+                print("  ", step["detail"])
         else:
             print("  ", json.dumps(data))
 
 
+@asynccontextmanager
+async def session(url, token):
+    """Open an MCP client session that sends this bearer token."""
+    async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http:
+        async with Client(streamable_http_client(url, http_client=http)) as client:
+            yield client
+
+
 async def run_client(url, token):
-    headers = {"Authorization": f"Bearer {token}"}
-    async with httpx2.AsyncClient(headers=headers) as http:
-        async with Client(streamable_http_client(url, http_client=http)) as c:
-            show("list_tables", await c.call_tool("list_tables"))
-            show("describe_table orders", await c.call_tool("describe_table", {"table": "orders"}))
-            show("top 5 customers by shipped value", await c.call_tool("run_select", {"sql": (
-                "SELECT customer, COUNT(*) AS orders, ROUND(SUM(total), 2) AS value "
-                "FROM order_totals WHERE status = 'SHIPPED' "
-                "GROUP BY customer ORDER BY value DESC LIMIT 5")}))
-            show("row limit (SELECT * FROM order_lines)", await c.call_tool(
-                "run_select", {"sql": "SELECT * FROM order_lines"}))
-            attacks = [
-                "SELECT 1; DROP TABLE orders",
-                "SELECT * FROM orders /* hidden */",
-                "WITH x AS (SELECT 1) DELETE FROM orders",
-                "PRAGMA query_only = OFF",
-                "ATTACH DATABASE 'evil.db' AS evil",
-                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) "
-                "SELECT count(*) FROM c",
-            ]
-            for sql in attacks:
-                show(f"attack: {sql}", await c.call_tool("run_select", {"sql": sql}))
+    async with session(url, token) as c:
+        show("list_tables", await c.call_tool("list_tables"))
+        show("describe_table orders", await c.call_tool("describe_table", {"table": "orders"}))
+        show("top 5 customers by shipped value", await c.call_tool("run_select", {"sql": (
+            "SELECT customer, COUNT(*) AS orders, ROUND(SUM(total), 2) AS value "
+            "FROM order_totals WHERE status = 'SHIPPED' "
+            "GROUP BY customer ORDER BY value DESC LIMIT 5")}))
+        show("row limit (SELECT * FROM order_lines)", await c.call_tool(
+            "run_select", {"sql": "SELECT * FROM order_lines"}))
+        attacks = [
+            "SELECT 1; DROP TABLE orders",
+            "SELECT * FROM orders /* hidden */",
+            "WITH x AS (SELECT 1) DELETE FROM orders",
+            "PRAGMA query_only = OFF",
+            "ATTACH DATABASE 'evil.db' AS evil",
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) "
+            "SELECT count(*) FROM c",
+        ]
+        for sql in attacks:
+            show(f"attack: {sql}", await c.call_tool("run_select", {"sql": sql}))
+
+
+async def run_features(url, tokens):
+    print("\n=== new in this round: roles, masks, pagination, explain, samples, rate limits ===")
+    async with session(url, tokens["admin"]) as c:
+        sql = "SELECT order_id, line_no, sku FROM order_lines ORDER BY order_id, line_no"
+        first = await c.call_tool("run_select", {"sql": sql})
+        show("[admin] page 1 of order_lines", first)
+        cursor = json.loads(first.content[0].text)["next_cursor"]
+        show("[admin] page 2 (same sql + next_cursor)",
+             await c.call_tool("run_select", {"sql": sql, "cursor": cursor}))
+        show("[admin] explain_query (plan only, the query does not run)", await c.call_tool(
+            "explain_query", {"sql": "SELECT * FROM orders WHERE order_id = 42"}))
+        show("[admin] sample_rows products n=3",
+             await c.call_tool("sample_rows", {"table": "products", "n": 3}))
+
+    async with session(url, tokens["analyst"]) as c:
+        show("[analyst] customers.name is masked to NULL", await c.call_tool("run_select", {
+            "sql": "SELECT customer_id, name, region FROM customers LIMIT 3"}))
+        show("[analyst] mask attack: alias, expression, WHERE", await c.call_tool("run_select", {
+            "sql": "SELECT upper(substr(name, 1, 4)) AS n, count(*) FROM customers "
+                   "WHERE name LIKE 'A%' OR name IS NULL GROUP BY n"}))
+        show("[analyst] mask attack: through the order_totals view", await c.call_tool(
+            "run_select", {"sql": "SELECT DISTINCT customer FROM order_totals"}))
+        summary = await c.read_resource("schema://summary")
+        data = json.loads(summary.contents[0].text)
+        masked = [f"{t['table']}.{col['column']}={col['mask']}" for t in data["tables"]
+                  for col in t["columns"] if "mask" in col]
+        print(f"\n> [analyst] resource schema://summary\n   role={data['role']} "
+              f"tables={[t['table'] for t in data['tables']]} masks={masked}")
+
+    async with session(url, tokens["catalog"]) as c:
+        show("[catalog] list_tables (allowlist: products)", await c.call_tool("list_tables"))
+        show("[catalog] allowlist attack: CTE named like an allowed table", await c.call_tool(
+            "run_select", {"sql": "WITH products AS (SELECT * FROM customers) SELECT * FROM products"}))
+        show("[catalog] deny mask: products.unit_price", await c.call_tool(
+            "run_select", {"sql": "SELECT sku, unit_price * 1 AS p FROM products"}))
+        print("\n> [catalog] rate limit 5 calls/minute")
+        for i in range(4, 9):  # this token has made 3 calls already
+            res = await c.call_tool("run_select", {"sql": "SELECT sku FROM products LIMIT 1"})
+            print(f"   call {i}: {'refused: ' + res.content[0].text if res.is_error else 'ok'}")
 
 
 def main():
@@ -84,16 +150,18 @@ def main():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    token = secrets.token_urlsafe(24)
     audit = HERE / "audit.log"
-    audit.unlink(missing_ok=True)
-    settings = Settings(db_url=f"sqlite:///{db}", token=token, max_rows=5, timeout_s=1.0,
-                        audit_path=str(audit), port=port)
-    server = start_server(settings)
+    for old in HERE.glob("audit.log*"):
+        old.unlink()
+    with tempfile.TemporaryDirectory() as tmp:
+        access_file, tokens = make_access_file(tmp)
+        settings = Settings(db_url=f"sqlite:///{db}", access_file=str(access_file), max_rows=5,
+                            timeout_s=1.0, audit_path=str(audit), port=port)
+        server = start_server(settings)
     url = f"http://127.0.0.1:{port}/mcp"
     print(f"server: {url}  (max_rows={settings.max_rows}, timeout={settings.timeout_s}s)")
 
-    asyncio.run(run_client(url, token))
+    asyncio.run(run_client(url, tokens["admin"]))
 
     print("\n> request with a wrong token")
     try:
@@ -101,9 +169,13 @@ def main():
     except Exception as exc:  # the SDK wraps the 401 in an exception group
         print("   refused by the server (HTTP 401):", type(exc).__name__)
 
+    asyncio.run(run_features(url, tokens))
+
     print(f"\n> last 3 audit lines ({audit.name})")
     for line in audit.read_text(encoding="utf-8").splitlines()[-3:]:
         print("  ", line)
+    print(f"\n> python -m readonly_sql_mcp.audit_summary {audit.name}")
+    print(audit_summary.render(audit_summary.summarize(audit)))
     server.should_exit = True
 
 
