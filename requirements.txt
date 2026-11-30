@@ -1,0 +1,4 @@
+mcp==2.3.0
+uvicorn==0.55.0
+# Optional, for the SQL Server backend only:
+# pyodbc
