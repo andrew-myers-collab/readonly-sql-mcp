@@ -83,7 +83,7 @@ class AccessFileTests(unittest.TestCase):
             "plain token in hash field": lambda d: d["tokens"][0].update(sha256=TOKENS["admin"]),
             "repeated name": lambda d: d["tokens"][1].update(name=d["tokens"][0]["name"]),
             "repeated hash": lambda d: d["tokens"][1].update(sha256=d["tokens"][0]["sha256"]),
-            "bad mask action": lambda d: d["roles"]["analyst"]["masks"].update({"a.b": "hash"}),
+            "bad mask action": lambda d: d["roles"]["analyst"]["masks"].update({"a.b": "last5"}),
             "bad mask key": lambda d: d["roles"]["analyst"]["masks"].update({"name": "null"}),
             "tables not a list": lambda d: d["roles"]["admin"].update(tables="orders"),
             "negative rate": lambda d: d["tokens"][0].update(rate_per_minute=-1),

@@ -11,7 +11,9 @@ A backend implements four methods:
 must enforce it inside the database engine or refuse the call.
 """
 
+import hashlib
 import re
+import secrets
 import sqlite3
 from contextlib import closing
 import time
@@ -56,17 +58,91 @@ def _authorizer(action, arg1, arg2, db_name, trigger):
     return sqlite3.SQLITE_OK
 
 
-def make_authorizer(policy=None):
+def mask_last4(value):
+    if value is None:
+        return None
+    text = value.hex() if isinstance(value, bytes) else str(value)
+    return "****" + text[-4:] if len(text) > 4 else "****"
+
+
+def mask_first1(value):
+    if value is None:
+        return None
+    text = value.hex() if isinstance(value, bytes) else str(value)
+    return text[:1] + "***"
+
+
+def mask_hash(value):
+    if value is None:
+        return None
+    data = value if isinstance(value, bytes) else str(value).encode()
+    return hashlib.sha256(data).hexdigest()[:12]
+
+
+MASK_FUNCTIONS = {"last4": mask_last4, "first1": mask_first1, "hash": mask_hash}
+_ALIAS_NAME = re.compile(r"\bm[0-9a-f]{32}\.")
+
+# Words after which a column is a filter, a sort key, a group key or a join key.
+_FILTER_WORDS = {"where", "on", "using", "order", "group", "having"}
+_SQL_TOKEN = re.compile(r"'(?:[^']|'')*'|\"((?:[^\"]|\"\")*)\"|\[([^\]]*)\]|`([^`]*)`"
+                        r"|([A-Za-z_][A-Za-z0-9_$]*)")
+
+
+def _filter_columns(sql):
+    """Return the lower-case names that appear after the first WHERE, ON, USING,
+    ORDER, GROUP or HAVING. Plain and quoted names count; strings do not."""
+    found, seen_filter = set(), False
+    for m in _SQL_TOKEN.finditer(sql):
+        name = next((g for g in m.groups() if g is not None), None)
+        if name is None:
+            continue  # a string literal
+        name = name.lower()
+        if m.group(4) is not None and name in _FILTER_WORDS:
+            seen_filter = True
+        elif seen_filter:
+            found.add(name)
+    return found
+
+
+def make_authorizer(policy=None, alias=None, shadow=(), touched=None):
     """Return an authorizer that also applies a role's allowlist and masks.
 
     SQLite reports every column read, also reads inside views, subqueries,
     joins, WHERE and ORDER BY, by its real table and column name. So an alias
     or an expression cannot hide a read from this check.
+
+    For partial masks (last4, first1, hash) the connection has a temporary
+    view per masked table (names in `shadow`) that reads the real table from
+    a second, randomly named handle on the same file (`alias`). An unqualified
+    name finds the temporary view first. A read of a partially masked column
+    from `main` is denied, so only the masked value can be read. `touched`
+    collects the partially masked columns that the query reads.
     """
     if policy is None or policy.is_unrestricted():
         return _authorizer
+    partial = policy.partial_masks()
+
+    def shadow_read(table, column):
+        """A read through our temporary views (db temp) or inside them (db alias)."""
+        if table not in shadow or not policy.allows_table(table):
+            return sqlite3.SQLITE_DENY  # also temp.sqlite_master: it holds the alias name
+        mask = policy.masks.get((table, column))
+        if mask == "deny":
+            return sqlite3.SQLITE_DENY
+        if mask == "null":
+            return sqlite3.SQLITE_IGNORE
+        if mask in MASK_FUNCTIONS and touched is not None:
+            touched.add(column)
+        return sqlite3.SQLITE_OK
 
     def authorizer(action, arg1, arg2, db_name, view):
+        if action == sqlite3.SQLITE_READ and alias and db_name == alias:
+            # The alias is random per connection, so only our view bodies read here.
+            table = (arg1 or "").lower()
+            return sqlite3.SQLITE_OK if table in shadow and policy.allows_table(table) \
+                else sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_READ and alias and db_name == "temp":
+            return shadow_read((arg1 or "").lower(), (arg2 or "").lower())
         verdict = _authorizer(action, arg1, arg2, db_name, view)
         if verdict != sqlite3.SQLITE_OK or action != sqlite3.SQLITE_READ:
             return verdict
@@ -81,6 +157,8 @@ def make_authorizer(policy=None):
             return sqlite3.SQLITE_DENY
         if mask == "null":
             return sqlite3.SQLITE_IGNORE  # SQLite reads the column as NULL everywhere
+        if (table, column) in partial:
+            return sqlite3.SQLITE_DENY  # the raw value; only the temporary view may read it
         return sqlite3.SQLITE_OK
 
     return authorizer
@@ -89,19 +167,56 @@ def make_authorizer(policy=None):
 class SQLiteBackend:
     name = "sqlite"
 
-    def __init__(self, path):
+    def __init__(self, path, authorizer_factory=None):
         self.path = Path(path).resolve()
         if not self.path.is_file():
             raise FileNotFoundError(f"database file not found: {self.path}")
+        # Injectable so that the self-check can prove it detects a broken authorizer.
+        self.authorizer_factory = authorizer_factory or make_authorizer
 
     def _connect(self, guard=True, policy=None):
+        return self._open(guard, policy)[0]
+
+    def _open(self, guard=True, policy=None):
+        """Return (connection, touched). `touched` fills with the partially
+        masked columns that a statement reads."""
         # Layer 2: the file opens in read-only mode. SQLite refuses all writes.
         uri = f"{self.path.as_uri()}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        alias, shadow, touched = None, set(), set()
+        partial = policy.partial_masks() if guard and policy is not None else {}
+        if partial:
+            alias, shadow = self._add_mask_views(conn, uri, partial)
         conn.execute("PRAGMA query_only = ON")  # second read-only switch
         if guard:
-            conn.set_authorizer(make_authorizer(policy))  # set last: it blocks PRAGMA from here on
-        return conn
+            # Set last: it blocks PRAGMA and CREATE from here on.
+            conn.set_authorizer(self.authorizer_factory(policy, alias, shadow, touched))
+        return conn, touched
+
+    @staticmethod
+    def _add_mask_views(conn, uri, partial):
+        """Make one temporary view per table with partial masks. The view
+        shows the masked value under the real column name."""
+        alias = "m" + secrets.token_hex(16)  # random, so a query cannot name it
+        conn.execute(f"ATTACH DATABASE ? AS {alias}", (uri,))
+        for name, fn in MASK_FUNCTIONS.items():
+            conn.create_function(f"mask_{name}", 1, fn, deterministic=True)
+        shadow = set()
+        for table in sorted({t for t, _ in partial}):
+            row = conn.execute("SELECT name FROM main.sqlite_schema WHERE type = 'table' "
+                               "AND lower(name) = ?", (table,)).fetchone()
+            if row is None:
+                continue  # no such table: nothing to read, nothing to mask
+            real = row[0]
+            cols = []
+            for (col,) in conn.execute("SELECT name FROM pragma_table_info(?)", (real,)):
+                quoted = SQLiteBackend.quote_table(col)
+                action = partial.get((table, col.lower()))
+                cols.append(f"mask_{action}({quoted}) AS {quoted}" if action else quoted)
+            q = SQLiteBackend.quote_table(real)
+            conn.execute(f"CREATE TEMP VIEW {q} AS SELECT {', '.join(cols)} FROM {alias}.{q}")
+            shadow.add(table)
+        return alias, shadow
 
     def list_tables(self):
         with closing(self._connect()) as conn:
@@ -125,7 +240,7 @@ class SQLiteBackend:
 
     def _run(self, sql, timeout_s, policy, read):
         """Run sql under the guards, then pass the cursor to read()."""
-        conn = self._connect(policy=policy)
+        conn, touched = self._open(policy=policy)
         deadline = time.monotonic() + timeout_s
         timed_out = False
 
@@ -139,7 +254,13 @@ class SQLiteBackend:
         # Layer 5: SQLite calls this every 10,000 VM steps.
         conn.set_progress_handler(check_deadline, 10_000)
         try:
-            return read(conn.execute(sql))
+            cur = conn.execute(sql)  # compiles the statement: the authorizer fills `touched`
+            if touched & _filter_columns(sql):
+                # Fail closed: a partially masked column may only be shown, not filtered,
+                # sorted, grouped or joined on.
+                raise AccessDenied("a partially masked column cannot be used in WHERE, ON, "
+                                   "USING, ORDER BY, GROUP BY or HAVING")
+            return read(cur)
         except sqlite3.Error as exc:
             if timed_out:
                 raise QueryTimeout(f"query exceeded {timeout_s} s") from None
@@ -169,7 +290,8 @@ class SQLiteBackend:
         # checks every read) but does not run it.
         rows = self._run(f"EXPLAIN QUERY PLAN {sql}", timeout_s, policy,
                          lambda cur: cur.fetchall())
-        return [{"id": r[0], "parent": r[1], "detail": r[3]} for r in rows]
+        # Remove the random handle of a mask view from the plan text.
+        return [{"id": r[0], "parent": r[1], "detail": _ALIAS_NAME.sub("", r[3])} for r in rows]
 
 
 def _skip(cur, offset):

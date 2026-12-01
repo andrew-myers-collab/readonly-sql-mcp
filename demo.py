@@ -9,6 +9,7 @@ import json
 import logging
 import secrets
 import socket
+import sqlite3
 import tempfile
 import threading
 import time
@@ -20,7 +21,7 @@ import uvicorn  # installed with mcp
 from mcp import Client  # pip install mcp
 from mcp.client.streamable_http import streamable_http_client
 
-from readonly_sql_mcp import audit_summary
+from readonly_sql_mcp import audit_summary, selfcheck
 from readonly_sql_mcp.access import hash_token
 from readonly_sql_mcp.server import Settings, build_http_app
 from scripts.make_demo_db import build
@@ -44,9 +45,17 @@ def make_access_file(folder):
     example["tokens"] = [{"name": f"demo-{role}", "role": role, "sha256": hash_token(tok)}
                          for role, tok in tokens.items()]
     example["tokens"][-1]["rate_per_minute"] = 5  # demo-catalog
+    # Two more admin tokens: one expired, one on the revocation list.
+    for label in ("expired", "revoked"):
+        tokens[label] = secrets.token_urlsafe(24)
+        example["tokens"].append({"name": f"demo-{label}", "role": "admin",
+                                  "sha256": hash_token(tokens[label])})
+    example["tokens"][-2]["expires"] = "2026-01-01T00:00:00Z"
     path = Path(folder) / "access.json"
     path.write_text(json.dumps(example, indent=1), encoding="utf-8")
-    return path, tokens
+    revoked = Path(folder) / "revoked.txt"
+    revoked.write_text("demo-revoked\n", encoding="utf-8")
+    return path, revoked, tokens
 
 
 def show(title, result):
@@ -143,6 +152,33 @@ async def run_features(url, tokens):
             print(f"   call {i}: {'refused: ' + res.content[0].text if res.is_error else 'ok'}")
 
 
+async def run_round2(url, tokens, db):
+    print("\n=== new in this round: partial masks, stable pages, expiry and revocation ===")
+    async with session(url, tokens["support"]) as c:
+        show("[support] partial mask last4 on customers.name", await c.call_tool("run_select", {
+            "sql": "SELECT customer_id, name FROM customers ORDER BY customer_id LIMIT 3"}))
+        show("[support] WHERE on a partially masked column", await c.call_tool("run_select", {
+            "sql": "SELECT customer_id FROM customers WHERE name LIKE 'A%'"}))
+    async with session(url, tokens["admin"]) as c:
+        sql = "SELECT order_id, status FROM orders ORDER BY order_id"
+        first = json.loads((await c.call_tool("run_select", {"sql": sql})).content[0].text)
+        with sqlite3.connect(db) as conn:  # another writer adds a row before page 2
+            conn.execute("INSERT INTO orders VALUES (0, 1, '2026-01-01', 'OPEN')")
+        conn.close()
+        second = json.loads((await c.call_tool("run_select", {
+            "sql": sql, "cursor": first["next_cursor"]})).content[0].text)
+        print(f"\n> [admin] stable pages (SQLMCP_PAGE_CACHE_ROWS=50) with an INSERT between pages")
+        print(f"   page 1 ids {[r[0] for r in first['rows']]}  snapshot={first['snapshot']}")
+        print(f"   page 2 ids {[r[0] for r in second['rows']]}  snapshot={second['snapshot']}")
+    for label in ("expired", "revoked"):
+        try:
+            async with session(url, tokens[label]) as c:
+                await c.call_tool("list_tables")
+            print(f"\n> {label} token: accepted (unexpected)")
+        except Exception:
+            print(f"\n> {label} token: refused by the server (HTTP 401)")
+
+
 def main():
     for name in ("httpx2", "mcp", "uvicorn"):  # hide library logs; the audit log stays on
         logging.getLogger(name).setLevel(logging.ERROR)
@@ -154,10 +190,11 @@ def main():
     for old in HERE.glob("audit.log*"):
         old.unlink()
     with tempfile.TemporaryDirectory() as tmp:
-        access_file, tokens = make_access_file(tmp)
+        access_file, revoked_file, tokens = make_access_file(tmp)
         settings = Settings(db_url=f"sqlite:///{db}", access_file=str(access_file), max_rows=5,
-                            timeout_s=1.0, audit_path=str(audit), port=port)
-        server = start_server(settings)
+                            timeout_s=1.0, audit_path=str(audit), port=port,
+                            revoked_file=str(revoked_file), page_cache_rows=50)
+        server = start_server(settings)  # the server keeps the last revocation list it read
     url = f"http://127.0.0.1:{port}/mcp"
     print(f"server: {url}  (max_rows={settings.max_rows}, timeout={settings.timeout_s}s)")
 
@@ -170,6 +207,9 @@ def main():
         print("   refused by the server (HTTP 401):", type(exc).__name__)
 
     asyncio.run(run_features(url, tokens))
+    asyncio.run(run_round2(url, tokens, db))
+    print("\n> python -m readonly_sql_mcp.selfcheck")
+    selfcheck.main()
 
     print(f"\n> last 3 audit lines ({audit.name})")
     for line in audit.read_text(encoding="utf-8").splitlines()[-3:]:
@@ -177,6 +217,7 @@ def main():
     print(f"\n> python -m readonly_sql_mcp.audit_summary {audit.name}")
     print(audit_summary.render(audit_summary.summarize(audit)))
     server.should_exit = True
+    build(db)  # undo the demo INSERT: the same seed gives the same file
 
 
 if __name__ == "__main__":

@@ -8,6 +8,11 @@
       "masks": {"customers.name": "null"},
       "rate_per_minute": 60
     },
+    "support": {
+      "tables": ["customers", "orders"],
+      "masks": {"customers.name": "last4"},
+      "rate_per_minute": 60
+    },
     "catalog": {
       "tables": ["products"],
       "masks": {"products.unit_price": "deny"},
