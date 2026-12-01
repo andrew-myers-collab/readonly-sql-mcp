@@ -21,10 +21,12 @@ py -3 -m venv .venv
 .venv\Scripts\python demo.py
 ```
 
-`demo.py` builds the demo database, starts the server on a free local port with three random tokens (roles
-`admin`, `analyst`, `catalog` from `config/access.example.json`), then acts as MCP clients over real HTTP: it
-lists tables, runs queries, tries six attacks and a wrong token, then pages through a result, explains a query,
-samples rows, attacks the masks and the allowlist, hits a rate limit, and prints the audit summary.
+`demo.py` builds the demo database, starts the server on a free local port with one random token per role
+(`admin`, `analyst`, `support`, `catalog` from `config/access.example.json`) plus an expired and a revoked
+token, then acts as MCP clients over real HTTP: it lists tables, runs queries, tries six attacks and a wrong
+token, then pages through a result, explains a query, samples rows, attacks the masks and the allowlist, hits a
+rate limit, shows a `last4` mask, keeps page 2 stable across an INSERT, is refused with the expired and the
+revoked token, runs the SQLite self-check, and prints the audit summary.
 
 To run the server for a real MCP client with one full-access token (the original mode):
 
@@ -105,14 +107,42 @@ server: http://127.0.0.1:50466/mcp  (max_rows=5, timeout=1.0s)
    call 5: ok
    call 6: refused: Error executing tool run_select: Rate limit: more than 5 calls per minute for this token
 
+=== new in this round: partial masks, stable pages, expiry and revocation ===
+
+> [support] partial mask last4 on customers.name  [ok]
+   columns: ['customer_id', 'name']
+   [1, '****tion']
+   [2, '****pply']
+   [3, '****nics']
+   truncated: False
+
+> [support] WHERE on a partially masked column  [ERROR]
+   Error executing tool run_select: Access denied: a partially masked column cannot be used in WHERE, ON, USING, ORDER BY, GROUP BY or HAVING
+
+> [admin] stable pages (SQLMCP_PAGE_CACHE_ROWS=50) with an INSERT between pages
+   page 1 ids [1, 2, 3, 4, 5]  snapshot=True
+   page 2 ids [6, 7, 8, 9, 10]  snapshot=True
+
+> expired token: refused by the server (HTTP 401)
+
+> revoked token: refused by the server (HTTP 401)
+
+> python -m readonly_sql_mcp.selfcheck
+SQLite 3.50.4 (Python 3.14.0)
+  PASS  allowlist: direct read
+  ...
+  PASS  mask last4: WHERE
+13 passed, 0 failed
+
 > python -m readonly_sql_mcp.audit_summary audit.log
-files: 1  events: 28  unreadable lines: 0
-tool calls: 26  ok 15, rejected 5, rate_limited 3, denied 2, timeout 1
+files: 1  events: 36  unreadable lines: 0
+tool calls: 30  ok 18, rejected 5, denied 3, rate_limited 3, timeout 1
 by token:
-  demo-admin      ok 8, rejected 5, timeout 1
+  demo-admin      ok 10, rejected 5, timeout 1
   demo-analyst    ok 4
   demo-catalog    ok 3, rate_limited 3, denied 2
-auth failures: 2  127.0.0.1 2
+  demo-support    ok 1, denied 1
+auth failures: 6  127.0.0.1 6
 ```
 
 ## Tools
@@ -121,7 +151,7 @@ auth failures: 2  127.0.0.1 2
 |---|---|---|
 | `list_tables` | none | the table and view names this token may read |
 | `describe_table` | `table` | column, type, nullable, primary key, and `mask` for a masked column |
-| `run_select` | `sql`, optional `cursor` | `columns`, `rows`, `truncated`, `next_cursor` |
+| `run_select` | `sql`, optional `cursor` | `columns`, `rows`, `truncated`, `next_cursor`, `snapshot` |
 | `explain_query` | `sql` | `plan`: the query plan steps; the query does not run |
 | `sample_rows` | `table`, `n` (1-20, default 5) | the first `n` rows, masks applied |
 
@@ -140,7 +170,8 @@ auth failures: 2  127.0.0.1 2
 | 5 | Query timeout | `backends.py` | SQLite progress handler aborts past the deadline; SQL Server uses the per-statement timeout |
 | - | Bearer token | `server.py` | ASGI middleware; the token's SHA-256 is compared in constant time with every known hash; 401 without a valid token |
 | - | Table allowlist | `backends.py` | the SQLite authorizer denies a read of any table outside the role, also inside views, CTEs and subqueries |
-| - | Column masks | `backends.py` | the SQLite authorizer turns a masked column into NULL, or refuses the query |
+| - | Column masks | `backends.py` | the SQLite authorizer turns a masked column into NULL, or refuses the query; partial masks read through a temporary view |
+| - | Expiry and revocation | `access.py` | 401 for an expired token or a token on the revocation list |
 | - | Rate limit | `access.py` | sliding one-minute window per token |
 | - | Audit log | `server.py` | one JSON line per tool call (token name, role, tool, SQL, outcome, ms, row count) and per failed login; the token is never written; the file rotates |
 
@@ -158,6 +189,7 @@ so a leaked copy of the file does not leak a token. `config/access.example.json`
     "admin":   {"tables": "*"},
     "analyst": {"tables": ["customers", "orders", "order_lines", "products", "order_totals"],
                 "masks": {"customers.name": "null"}, "rate_per_minute": 60},
+    "support": {"tables": ["customers", "orders"], "masks": {"customers.name": "last4"}},
     "catalog": {"tables": ["products"], "masks": {"products.unit_price": "deny"}, "rate_per_minute": 10}
   },
   "tokens": [
@@ -169,14 +201,17 @@ so a leaked copy of the file does not leak a token. `config/access.example.json`
 
 - `tables` is `"*"` or a list. Names are not case sensitive.
 - A view is a table for the allowlist. To use a view, list the view and every table it reads.
-- `python -m readonly_sql_mcp.access new --name NAME --role ROLE` prints a random token once and the entry
-  to paste. The server never stores or logs the token.
-- The server refuses to start if the file has an unknown role, a bad hash, a repeated name or hash, or a bad mask.
+- `python -m readonly_sql_mcp.access new --name NAME --role ROLE [--days N]` prints a random token once and
+  the entry to paste. The server never stores or logs the token. See
+  [Token expiry and revocation](#token-expiry-and-revocation).
+- The server refuses to start if the file has an unknown role, a bad hash, a repeated name or hash, a bad mask,
+  or a bad `expires` date.
 - Without `SQLMCP_ACCESS_FILE`, `SQLMCP_TOKEN` works as before: one token, role `full`, all tables.
 
 ## Column masks
 
-A mask is `"table.column": "null"` or `"table.column": "deny"`.
+A mask is `"table.column": "<action>"`. The action is `null`, `deny`, or a partial mask: `last4`, `first1` or
+`hash`. A mask names a table column, not a view column.
 
 - `null`: the database reads the column as NULL. This holds everywhere in the query: the select list, aliases,
   expressions, `WHERE`, `ORDER BY`, `GROUP BY`, joins, CTEs, subqueries and views. So `WHERE name LIKE 'A%'`
@@ -189,6 +224,30 @@ does not change that name. `tests/test_attacks.py` runs 58 bypass attempts (alia
 `CAST AS BLOB`, `json_object`, `group_concat`, `UNION`, CTEs, views, `rowid` of a masked key, `LIKE` and
 `CASE` inference, CTEs named like an allowed table, `sqlite_schema`, `pragma_table_info`, `temp.`, `dbstat`)
 against the backend with no validator and again through the MCP tools.
+
+### Partial masks: last4, first1, hash
+
+| Action | `Acme Distribution` reads as |
+|---|---|
+| `last4` | `****tion` (4 characters or fewer: `****`) |
+| `first1` | `A***` |
+| `hash` | `9fae987b4889`: the first 12 hex characters of SHA-256; the same value gives the same hash |
+
+The authorizer cannot change a value, so the backend does this for each query of a role with partial masks:
+
+1. It opens a second, read-only handle on the same file under a random name (128 bits, new per query).
+2. It registers `mask_last4`, `mask_first1` and `mask_hash` as deterministic SQL functions.
+3. It makes a temporary view with the table's own name, which shows `mask_last4(name) AS name`. An unqualified
+   `customers` finds the temporary view first.
+4. The authorizer denies a read of the raw column from `main` (`main.customers`, a CTE over it, or a view in
+   the file such as `order_totals`), and any read of `temp.sqlite_master`, which holds the random name.
+
+So an alias, an expression, `hex()`, a CTE or a subquery can only see the masked value. `null` and `deny` masks
+on the same table still apply. As a second guard, the backend refuses a query that reads a partially masked
+column and names it after `WHERE`, `ON`, `USING`, `ORDER BY`, `GROUP BY` or `HAVING`, with "Access denied: a
+partially masked column cannot be used in ...". `explain_query` shows the plan without the random name.
+`hash` is not salted: a caller who guesses a value can check the guess. Use `null` or `deny` for values with few
+possible values.
 
 One attack found during this work: SQLite passes the name of a CTE in the same argument as the name of a view.
 An early version trusted that argument to let a listed view read its base tables, so
@@ -212,6 +271,58 @@ for a stable order. Cursors stop working when the server restarts (the key is ra
   (any case); the server then quotes it, so a name cannot carry SQL.
 - `schema://summary` gives a model the whole allowed schema in one read.
 
+## Token expiry and revocation
+
+- A token entry can hold `"expires": "2026-12-31T00:00:00Z"` (ISO 8601 with a time zone). From that moment
+  the token gets HTTP 401. A date that does not parse, or has no zone, stops the server at start-up.
+- `access new --name NAME --role ROLE --days 90` prints the token, the expiry, and the entry with `expires`.
+- `SQLMCP_REVOKED_FILE` names a text file with one token name per line (`#` lines and blank lines are
+  skipped). A token on the list gets HTTP 401. The server reads the file again when its mtime changes, at most
+  every 5 seconds, so an edit works without a restart. If the file is gone later, the last list stays in force;
+  if it is missing at start-up, the server does not start.
+- The audit log writes `"event": "auth_failed"` with `"reason": "expired"` or `"reason": "revoked"`. A
+  failure for an unknown token has no `reason`, as before.
+
+## Stable pagination
+
+Set `SQLMCP_PAGE_CACHE_ROWS=N` (default `0`, off). The first `run_select` call then reads up to N rows, returns
+the first page, and keeps the rows in memory for 120 seconds. The next pages read those rows, so an INSERT or
+UPDATE between pages does not shift them. The result has `"snapshot": true` when the page comes from the
+kept rows.
+
+- The snapshot is bound to the token name and the SQL text, like the cursor. Another token or other SQL gets
+  "invalid cursor".
+- After 120 seconds a cursor gives "the page snapshot expired ...; run the query again without a cursor".
+- Past N rows, pages run the query again as before (`"snapshot": false`). N must be larger than
+  `SQLMCP_MAX_ROWS` to have an effect. At most 64 snapshots are kept; the oldest goes first.
+- With the cache off, `snapshot` is always `false` and pages run the query again.
+
+## Keyword precision
+
+The deny-list does not apply to a name after a dot (`t.set`, `"t".update`) or in quotes (`"set"`). A forbidden
+word in statement position is still blocked. The rule is narrow on purpose:
+
+- No space after the dot, and the part before it must be a name or a quoted name. `SELECT 1.INTO t` and
+  `SELECT t. INTO x` stay blocked.
+- A qualified name followed by `(` is a call, so `x.load_extension(...)` and `dbo.OPENQUERY(...)` stay blocked.
+- The check for `xp_` and `sp_` procedures still reads the full text, so `master.dbo.xp_cmdshell` is blocked.
+
+SQLite itself does not parse some keywords after a dot (`t.set` is a syntax error there; quote it as `t."set"`).
+
+## Self-check after an upgrade
+
+The allowlist and masks rely on SQLite reporting every read to the authorizer. After you change the Python or
+SQLite version, run:
+
+```
+.venv\Scripts\python -m readonly_sql_mcp.selfcheck
+```
+
+It prints the SQLite version, makes a small temporary database, and runs 13 probes: allowlist reads through
+subqueries, CTEs and views, `sqlite_schema`, and each mask kind in the select list and in `WHERE`. It exits 1
+when a probe fails. The tests prove that an authorizer that allows every read makes it fail. CI runs it on each
+operating system and Python version.
+
 ## Audit log rotation and summary
 
 The audit file rotates at `SQLMCP_AUDIT_MAX_BYTES` and keeps `SQLMCP_AUDIT_BACKUPS` old files
@@ -230,6 +341,8 @@ and the five most common errors.
 | Variable | Default | Meaning |
 |---|---|---|
 | `SQLMCP_ACCESS_FILE` | (none) | access file with roles and token hashes; when set, `SQLMCP_TOKEN` is not used |
+| `SQLMCP_REVOKED_FILE` | (none) | text file of revoked token names, one per line |
+| `SQLMCP_PAGE_CACHE_ROWS` | `0` (off) | rows kept per query for stable pages |
 | `SQLMCP_TOKEN` | (required without an access file) | one full-access bearer token, 16+ characters |
 | `SQLMCP_RATE_PER_MINUTE` | `0` (no limit) | default calls per minute per token, when the role or token sets none |
 | `SQLMCP_DB_URL` | `sqlite:///data/demo.db` | backend URL |
@@ -259,6 +372,7 @@ available for SQL Server.
 - The validator does not parse SQL. It blanks out string literals and quoted identifiers, then applies plain
   rules: one statement, no comments, first word `SELECT` or `WITH`, no forbidden keyword. It prefers a false
   reject over a false accept. `REPLACE(...)` the string function is allowed; `REPLACE` the statement is not.
+  See [Keyword precision](#keyword-precision) for names after a dot.
 - The backend is a small class with three methods. Add a backend by writing one class and a URL prefix in
   `make_backend`.
 - Transport is stateless streamable HTTP with JSON responses, which suits a load balancer or an API gateway.
@@ -272,14 +386,14 @@ available for SQL Server.
 
 ## Limits
 
-- Tokens are static. There is no expiry, no OAuth and no revocation list; remove the entry and restart.
+- Tokens are static bearer secrets with an optional expiry. There is no OAuth.
 - Rate limits are in memory, per process. Several server processes each count on their own.
-- Allowlists and masks are enforced only on SQLite. Mask `null` changes the value to NULL, not to a partial
-  value such as the last four digits.
-- Pagination re-runs the query for each page. Data that changes between pages can shift rows.
-- The allowlist and masks rely on SQLite reporting every read to the authorizer. The tests show this for the
-  bundled SQLite (3.50); run them again after you change the Python or SQLite version.
-- The keyword deny-list blocks some legal reads, for example a column named `set` that is not quoted.
+- Allowlists and masks are enforced only on SQLite.
+- A partially masked column cannot be filtered, sorted, grouped or joined on, and a view in the database file
+  that reads it is refused for that role. The check on those clauses reads column names in the SQL text, so it
+  also refuses some harmless queries.
+- Page snapshots live in the memory of one process and are lost on a restart. Past `SQLMCP_PAGE_CACHE_ROWS`
+  rows, pages run the query again.
 - A read can still be expensive. Row limits and timeouts bound cost. Masks protect the columns you list,
   and no others; also restrict what the database login can see.
 - The SQL Server backend is not covered by the automated tests.
@@ -289,6 +403,7 @@ available for SQL Server.
 
 ```
 .venv\Scripts\python -m unittest discover -s tests -t .
+.venv\Scripts\python -m readonly_sql_mcp.selfcheck
 ```
 
 ## License

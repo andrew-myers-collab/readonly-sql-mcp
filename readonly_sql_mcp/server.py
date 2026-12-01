@@ -16,8 +16,9 @@ from pathlib import Path
 from mcp.server.mcpserver import MCPServer  # pip install mcp
 from mcp.server.mcpserver.exceptions import ToolError
 
-from .access import FULL_ACCESS, Principal, RateLimiter, TokenStore
+from .access import FULL_ACCESS, Principal, RateLimiter, RevocationList, TokenStore
 from .backends import AccessDenied, BackendError, QueryTimeout, make_backend
+from .pagecache import PageCache, SnapshotExpired
 from .validator import QueryRejected, validate_select
 
 MIN_TOKEN_LENGTH = 16
@@ -32,7 +33,9 @@ class Settings:
     db_url: str = "sqlite:///data/demo.db"
     token: str = ""
     access_file: str = ""
+    revoked_file: str = ""
     rate_per_minute: int = 0
+    page_cache_rows: int = 0  # 0 = off: each page runs the query again
     max_rows: int = 200
     timeout_s: float = 5.0
     audit_path: str = "audit.log"
@@ -48,6 +51,8 @@ class Settings:
             db_url=env.get("SQLMCP_DB_URL", cls.db_url),
             token=env.get("SQLMCP_TOKEN", ""),
             access_file=env.get("SQLMCP_ACCESS_FILE", ""),
+            revoked_file=env.get("SQLMCP_REVOKED_FILE", ""),
+            page_cache_rows=int(env.get("SQLMCP_PAGE_CACHE_ROWS", cls.page_cache_rows)),
             rate_per_minute=int(env.get("SQLMCP_RATE_PER_MINUTE", cls.rate_per_minute)),
             max_rows=int(env.get("SQLMCP_MAX_ROWS", cls.max_rows)),
             timeout_s=float(env.get("SQLMCP_TIMEOUT_S", cls.timeout_s)),
@@ -95,11 +100,15 @@ class AuditLog:
 def make_token_store(settings):
     """Read the access file, or fall back to the single SQLMCP_TOKEN."""
     if settings.access_file:
-        return TokenStore.from_file(settings.access_file, settings.rate_per_minute)
-    if len(settings.token) < MIN_TOKEN_LENGTH:
+        store = TokenStore.from_file(settings.access_file, settings.rate_per_minute)
+    elif len(settings.token) < MIN_TOKEN_LENGTH:
         raise SystemExit(f"Set SQLMCP_TOKEN to a secret of at least {MIN_TOKEN_LENGTH} characters, "
                          "or set SQLMCP_ACCESS_FILE.")
-    return TokenStore.single(settings.token, settings.rate_per_minute)
+    else:
+        store = TokenStore.single(settings.token, settings.rate_per_minute)
+    if settings.revoked_file:
+        store.revoked = RevocationList(settings.revoked_file)
+    return store
 
 
 class BearerAuth:
@@ -115,9 +124,9 @@ class BearerAuth:
             return await self.app(scope, receive, send)
         header = dict(scope.get("headers") or []).get(b"authorization", b"")
         scheme, _, given = header.partition(b" ")
-        principal = None
+        principal, reason = None, None
         if scheme.lower() == b"bearer" and given.strip():
-            principal = self.store.lookup(given.strip().decode("utf-8", "replace"))
+            principal, reason = self.store.authenticate(given.strip().decode("utf-8", "replace"))
         if principal is not None:
             reset = _current.set(principal)
             try:
@@ -125,7 +134,8 @@ class BearerAuth:
             finally:
                 _current.reset(reset)
         client = (scope.get("client") or ("?",))[0]
-        self.audit.write(event="auth_failed", client=client, path=scope.get("path"))
+        extra = {"reason": reason} if reason in ("expired", "revoked") else {}
+        self.audit.write(event="auth_failed", client=client, path=scope.get("path"), **extra)
         body = b'{"error":"unauthorized"}'
         await send({"type": "http.response.start", "status": 401, "headers": [
             (b"content-type", b"application/json"),
@@ -146,12 +156,18 @@ class CursorCodec:
     def _mac(self, body):
         return hmac.new(self.secret, body, hashlib.sha256).hexdigest()[:32]
 
-    def encode(self, sql, principal, offset):
-        body = json.dumps({"q": _sha(sql), "p": principal.name, "o": offset},
-                          separators=(",", ":")).encode()
+    def encode(self, sql, principal, offset, snap=None):
+        data = {"q": _sha(sql), "p": principal.name, "o": offset}
+        if snap:
+            data["s"] = snap  # the page-cache snapshot id
+        body = json.dumps(data, separators=(",", ":")).encode()
         return base64.urlsafe_b64encode(body).decode().rstrip("=") + "." + self._mac(body)
 
     def decode(self, cursor, sql, principal):
+        return self.decode_page(cursor, sql, principal)[0]
+
+    def decode_page(self, cursor, sql, principal):
+        """Return (offset, snapshot id or None)."""
         try:
             b64, mac = cursor.split(".")
             body = base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4))
@@ -163,7 +179,7 @@ class CursorCodec:
             offset = int(data["o"])
             if offset < 0:
                 raise ValueError
-            return offset
+            return offset, data.get("s")
         except (ValueError, KeyError, TypeError):
             raise QueryRejected("invalid cursor (wrong query, wrong token, tampered or expired)")
 
@@ -177,7 +193,7 @@ class RateLimited(RuntimeError):
     pass
 
 
-def build_server(settings, backend=None, principal=_LOCAL, limiter=None):
+def build_server(settings, backend=None, principal=_LOCAL, limiter=None, page_cache=None):
     """Create the MCPServer and register the tools.
 
     `principal` is the caller used when no HTTP request carries one, as with
@@ -188,6 +204,8 @@ def build_server(settings, backend=None, principal=_LOCAL, limiter=None):
     audit = AuditLog(settings.audit_path, settings.audit_max_bytes, settings.audit_backups)
     limiter = limiter or RateLimiter()
     cursors = CursorCodec()
+    if page_cache is None and settings.page_cache_rows > 0:
+        page_cache = PageCache(settings.page_cache_rows)
     mcp = MCPServer(
         name="readonly-sql",
         instructions=(
@@ -269,12 +287,50 @@ def build_server(settings, backend=None, principal=_LOCAL, limiter=None):
         """
         def run(who):
             clean = validate_select(sql)
-            offset = cursors.decode(cursor, sql, who) if cursor else 0
+            offset, snap = cursors.decode_page(cursor, sql, who) if cursor else (0, None)
+            if snap:
+                page = cached_page(who, offset, snap)
+                if page is not None:
+                    return page
+            elif not cursor and page_cache is not None and page_cache.max_rows > settings.max_rows:
+                return first_page_with_snapshot(who, clean)
+            # Old behavior: run the query again and skip the earlier rows.
             result = backend.run_select(clean, settings.max_rows, settings.timeout_s,
                                         offset=offset, policy=who.policy)
             result["next_cursor"] = (cursors.encode(sql, who, offset + settings.max_rows)
                                      if result["truncated"] else None)
+            result["snapshot"] = False
             return result
+
+        def first_page_with_snapshot(who, clean):
+            limit = settings.max_rows
+            full = backend.run_select(clean, page_cache.max_rows, settings.timeout_s,
+                                      policy=who.policy)
+            rows = full["rows"]
+            if len(rows) <= limit and not full["truncated"]:
+                return {**full, "next_cursor": None, "snapshot": False}
+            snap = page_cache.put(who.name, _sha(sql), full["columns"], rows,
+                                  complete=not full["truncated"])
+            return {"columns": full["columns"], "rows": rows[:limit], "truncated": True,
+                    "next_cursor": cursors.encode(sql, who, limit, snap), "snapshot": True}
+
+        def cached_page(who, offset, snap):
+            """Read one page from the snapshot. Return None when the snapshot
+            does not hold the whole page; the caller then runs the query."""
+            try:
+                if page_cache is None:
+                    raise SnapshotExpired(snap)
+                columns, rows, complete = page_cache.get(snap, who.name, _sha(sql))
+            except SnapshotExpired:
+                raise QueryRejected("the page snapshot expired (after 120 s or a restart); "
+                                    "run the query again without a cursor") from None
+            end = offset + settings.max_rows
+            if end > len(rows) and not complete:
+                return None
+            truncated = end < len(rows) or not complete
+            return {"columns": columns, "rows": rows[offset:end], "truncated": truncated,
+                    "next_cursor": cursors.encode(sql, who, end, snap) if truncated else None,
+                    "snapshot": True}
         detail = {"sql": sql, "sql_sha256": _sha(sql)}
         if cursor:
             detail["cursor"] = True
