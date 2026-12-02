@@ -2,13 +2,17 @@
 
     python -m readonly_sql_mcp.audit_summary audit.log
     python -m readonly_sql_mcp.audit_summary audit.log --json
+    python -m readonly_sql_mcp.audit_summary --verify audit.log
 """
 
 import argparse
+import hashlib
 import json
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
+
+GENESIS = "0" * 64  # the `prev` of the first line of a new log
 
 
 def log_files(path):
@@ -60,6 +64,64 @@ def summarize(path):
     }
 
 
+def line_hash(raw):
+    """SHA-256 hex of one line's bytes, without the line end."""
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _lines(f):
+    """(line number, bytes) of each non-blank line of one file."""
+    return [(n, raw) for n, raw in enumerate(Path(f).read_bytes().splitlines(), 1) if raw.strip()]
+
+
+def last_line_hash(path):
+    """Hash of the newest line in the log or its rotated files, or None."""
+    for f in reversed(log_files(path)):
+        lines = _lines(f)
+        if lines:
+            return line_hash(lines[-1][1])
+    return None
+
+
+def verify(path):
+    """Check the hash chain over the rotated files and the log. Return (ok, message).
+
+    Lines without `prev` before the first chained line are an old, unchained log.
+    The first chained line is the anchor: its own `prev` cannot be checked.
+    """
+    files = log_files(path)
+    before, chained, unchained, anchor = None, 0, 0, None
+    for f in files:
+        for n, raw in _lines(f):
+            where = f"{Path(f).name} line {n}"
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                event = None
+            if not isinstance(event, dict):
+                return False, f"FAIL {where}: not a JSON object"
+            if "prev" not in event:
+                if chained:
+                    return False, f"FAIL {where}: no prev inside the chain"
+                unchained += 1
+            elif before is not None and event["prev"] != line_hash(before):
+                return False, (f"FAIL {where}: prev does not match the line before "
+                               "(a line was edited, deleted or added)")
+            else:
+                if anchor is None:
+                    anchor = event["prev"]
+                chained += 1
+            before = raw
+    if not chained:
+        return True, f"unchained: {unchained} lines have no prev; nothing to verify"
+    notes = [f"OK {chained} chained lines in {len(files)} file(s)"]
+    if unchained:
+        notes.append(f"{unchained} older lines are unchained")
+    if anchor not in (GENESIS, None) and not unchained:
+        notes.append("the chain starts in an older file that is gone")
+    return True, "; ".join(notes)
+
+
 def _pct(values, pct):
     """Nearest-rank percentile."""
     ordered = sorted(values)
@@ -92,10 +154,16 @@ def main(argv=None):
                                      description="Summarize the audit log and its rotated files.")
     parser.add_argument("path", nargs="?", default="audit.log")
     parser.add_argument("--json", action="store_true", help="print JSON instead of text")
+    parser.add_argument("--verify", action="store_true",
+                        help="check the hash chain; exit 0 when it holds, 1 when it is broken")
     args = parser.parse_args(argv)
-    summary = summarize(args.path)
-    if not summary["files"]:
+    if not log_files(args.path):
         parser.exit(1, f"no audit file at {args.path}\n")
+    if args.verify:
+        ok, message = verify(args.path)
+        print(message)
+        raise SystemExit(0 if ok else 1)
+    summary = summarize(args.path)
     print(json.dumps(summary, indent=1) if args.json else render(summary))
 
 

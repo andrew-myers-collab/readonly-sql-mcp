@@ -7,6 +7,10 @@ A backend implements four methods:
     run_select(sql, max_rows, timeout_s, offset=0, policy=None) -> dict(columns, rows, truncated)
     explain(sql, timeout_s, policy=None) -> list[dict]
 
+For count_rows and the cost guard it also has quote_column(name),
+full_scans(sql, timeout_s, policy=None, params=()) -> set[str] and
+count_table(name) -> int. run_select also takes params=() for bound values.
+
 `policy` (see access.py) holds a table allowlist and column masks. A backend
 must enforce it inside the database engine or refuse the call.
 """
@@ -238,7 +242,7 @@ class SQLiteBackend:
         return [{"column": r[0], "type": r[1], "nullable": not (r[2] or r[3]),"primary_key": bool(r[3])}
                 for r in rows]
 
-    def _run(self, sql, timeout_s, policy, read):
+    def _run(self, sql, timeout_s, policy, read, params=()):
         """Run sql under the guards, then pass the cursor to read()."""
         conn, touched = self._open(policy=policy)
         deadline = time.monotonic() + timeout_s
@@ -254,7 +258,7 @@ class SQLiteBackend:
         # Layer 5: SQLite calls this every 10,000 VM steps.
         conn.set_progress_handler(check_deadline, 10_000)
         try:
-            cur = conn.execute(sql)  # compiles the statement: the authorizer fills `touched`
+            cur = conn.execute(sql, params)  # compiles the statement: the authorizer fills `touched`
             if touched & _filter_columns(sql):
                 # Fail closed: a partially masked column may only be shown, not filtered,
                 # sorted, grouped or joined on.
@@ -276,12 +280,14 @@ class SQLiteBackend:
     def quote_table(name):
         return '"' + name.replace('"', '""') + '"'
 
-    def run_select(self, sql, max_rows, timeout_s, offset=0, policy=None):
+    quote_column = quote_table
+
+    def run_select(self, sql, max_rows, timeout_s, offset=0, policy=None, params=()):
         def read(cur):
             _skip(cur, offset)
             # Layer 4: fetch one row more than the limit to detect truncation.
             return [d[0] for d in cur.description or []], cur.fetchmany(max_rows + 1)
-        columns, rows = self._run(sql, timeout_s, policy, read)
+        columns, rows = self._run(sql, timeout_s, policy, read, params)
         return {"columns": columns, "rows": [list(r) for r in rows[:max_rows]],
                 "truncated": len(rows) > max_rows}
 
@@ -292,6 +298,36 @@ class SQLiteBackend:
                          lambda cur: cur.fetchall())
         # Remove the random handle of a mask view from the plan text.
         return [{"id": r[0], "parent": r[1], "detail": _ALIAS_NAME.sub("", r[3])} for r in rows]
+
+    def full_scans(self, sql, timeout_s, policy=None, params=()):
+        """Return the real names of the tables that the query reads from start
+        to end without an index. The query compiles under the guards but does not run.
+
+        This reads the bytecode of EXPLAIN, not the text of EXPLAIN QUERY PLAN:
+        the plan text shows an alias ("SCAN o"), not the table name.
+        """
+        program = self._run(f"EXPLAIN {sql}", timeout_s, policy, lambda cur: cur.fetchall(),
+                            params)
+        with closing(self._connect(guard=False)) as conn:
+            # A mask view reads the same file through another handle, so the
+            # root pages of main are the root pages of every handle except temp.
+            roots = {page: (kind, table) for page, kind, table in conn.execute(
+                "SELECT rootpage, type, tbl_name FROM main.sqlite_schema "
+                "WHERE type IN ('table', 'index')")}
+        # Two passes: a co-routine can open a cursor after the code that loops on it.
+        cursors = {r[2]: roots.get(r[3]) for r in program if r[1] == "OpenRead" and r[4] != 1}
+        found = set()
+        for r in program:
+            # Rewind and Last start a walk over every row; Count counts every row.
+            target = cursors.get(r[2]) if r[1] in ("Rewind", "Last", "Count") else None
+            if target and target[0] == "table":
+                found.add(target[1])
+        return found
+
+    def count_table(self, table):
+        """Row count of one table, for the cost guard. The name comes from the schema."""
+        with closing(self._connect(guard=False)) as conn:
+            return conn.execute(f"SELECT count(*) FROM {self.quote_table(table)}").fetchone()[0]
 
 
 def _skip(cur, offset):
@@ -351,11 +387,11 @@ class SqlServerBackend:
         return [{"column": r[0], "type": r[1], "nullable": r[2] == "YES", "primary_key": None}
                 for r in rows]
 
-    def run_select(self, sql, max_rows, timeout_s, offset=0, policy=None):
+    def run_select(self, sql, max_rows, timeout_s, offset=0, policy=None, params=()):
         _refuse_policy(policy)
         conn = self._connect(timeout_s)
         try:
-            cur = conn.cursor().execute(sql)
+            cur = conn.cursor().execute(sql, *params)
             columns = [d[0] for d in cur.description or []]
             _skip(cur, offset)
             rows = cur.fetchmany(max_rows + 1)
@@ -373,8 +409,16 @@ class SqlServerBackend:
     def quote_table(name):
         return ".".join("[" + part.replace("]", "]]") + "]" for part in name.split("."))
 
+    @staticmethod
+    def quote_column(name):
+        return "[" + name.replace("]", "]]") + "]"
+
     def explain(self, sql, timeout_s, policy=None):
         raise BackendError("explain_query is not available for SQL Server in this version")
+
+    def full_scans(self, sql, timeout_s, policy=None, params=()):
+        # Fail closed: with SQLMCP_MAX_SCAN_ROWS set, no query runs unchecked.
+        raise BackendError("the query cost guard (max_scan_rows) is not available for SQL Server")
 
 
 def _refuse_policy(policy):

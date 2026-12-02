@@ -1,4 +1,4 @@
-"""Tokens, roles, table allowlists, column masks, expiry, revocation and rate limits.
+"""Tokens, roles, table allowlists, column masks, expiry, revocation, rate and scan limits.
 
 The access file is JSON:
 
@@ -6,7 +6,7 @@ The access file is JSON:
       "roles": {
         "analyst": {"tables": ["orders", "customers"],
                     "masks": {"customers.name": "null"},
-                    "rate_per_minute": 60},
+                    "rate_per_minute": 60, "max_scan_rows": 100000},
         "admin":   {"tables": "*"}
       },
       "tokens": [
@@ -68,6 +68,7 @@ class Principal:
     policy: Policy
     rate_per_minute: int = 0  # 0 means no limit
     expires: float | None = None  # Unix time; None means the token never expires
+    max_scan_rows: int | None = None  # None: use SQLMCP_MAX_SCAN_ROWS; 0: no cost guard
 
 
 FULL_ACCESS = Policy()
@@ -129,8 +130,11 @@ class TokenStore:
     def from_dict(cls, data, default_rate=0, **kwargs):
         roles = {}
         for role_name, spec in (data.get("roles") or {}).items():
+            scan = spec.get("max_scan_rows")
+            if scan is not None and (not isinstance(scan, int) or scan < 0):
+                raise AccessConfigError(f"role {role_name!r}: max_scan_rows must be 0 or more")
             roles[role_name] = (_parse_policy(role_name, spec),
-                                int(spec.get("rate_per_minute", default_rate)))
+                                int(spec.get("rate_per_minute", default_rate)), scan)
         by_hash, names = {}, set()
         for entry in data.get("tokens") or []:
             name, role, digest = entry.get("name"), entry.get("role"), str(entry.get("sha256", ""))
@@ -143,13 +147,13 @@ class TokenStore:
                 raise AccessConfigError(f"token {name!r}: sha256 must be 64 hex characters")
             if digest in by_hash:
                 raise AccessConfigError(f"token {name!r}: same hash as another token")
-            policy, role_rate = roles[role]
+            policy, role_rate, scan = roles[role]
             rate = int(entry.get("rate_per_minute", role_rate))
             if rate < 0:
                 raise AccessConfigError(f"token {name!r}: rate_per_minute must be 0 or more")
             expires = _parse_expiry(name, entry["expires"]) if "expires" in entry else None
             names.add(name)
-            by_hash[digest] = Principal(name, role, policy, rate, expires)
+            by_hash[digest] = Principal(name, role, policy, rate, expires, scan)
         if not by_hash:
             raise AccessConfigError("the access file has no tokens")
         return cls(by_hash, **kwargs)
