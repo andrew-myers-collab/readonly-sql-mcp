@@ -26,7 +26,9 @@ py -3 -m venv .venv
 token, then acts as MCP clients over real HTTP: it lists tables, runs queries, tries six attacks and a wrong
 token, then pages through a result, explains a query, samples rows, attacks the masks and the allowlist, hits a
 rate limit, shows a `last4` mask, keeps page 2 stable across an INSERT, is refused with the expired and the
-revoked token, runs the SQLite self-check, and prints the audit summary.
+revoked token, counts rows with `count_rows`, is stopped by the cost guard, shares one rate budget between two
+servers, verifies the audit hash chain (and fails it on an edited copy), runs the SQLite self-check, and prints
+the audit summary.
 
 To run the server for a real MCP client with one full-access token (the original mode):
 
@@ -127,6 +129,31 @@ server: http://127.0.0.1:50466/mcp  (max_rows=5, timeout=1.0s)
 
 > revoked token: refused by the server (HTTP 401)
 
+=== new in this round: count_rows, cost guard, shared rate limits, audit hash chain ===
+
+> [admin] count_rows orders where status = SHIPPED  [ok]
+   {"count": 248}
+
+> [support] count_rows filter on the masked customers.name  [ERROR]
+   Error executing tool count_rows: Access denied: a masked column cannot be used in where_equals: name
+
+> [support] cost guard (max_scan_rows 100): SELECT ... FROM orders o WHERE status = 'OPEN'  [ERROR]
+   Error executing tool run_select: Query rejected: full scan of orders
+
+> [support] cost guard: the same table by its key  [ok]
+   columns: ['order_id', 'status']
+   [42, 'CANCELLED']
+   truncated: False
+
+> shared rate limits (SQLMCP_RATE_STATE): a second server on another port, same file
+   [catalog] on server B: Error executing tool list_tables: Rate limit: more than 5 calls per minute for this token
+   [admin] on server B: ok
+
+> python -m readonly_sql_mcp.audit_summary --verify audit.log
+   OK 42 chained lines in 1 file(s)
+> the same check on a copy with line 1 edited (ok -> denied)
+   FAIL audit-edited.log line 2: prev does not match the line before (a line was edited, deleted or added)
+
 > python -m readonly_sql_mcp.selfcheck
 SQLite 3.50.4 (Python 3.14.0)
   PASS  allowlist: direct read
@@ -135,13 +162,13 @@ SQLite 3.50.4 (Python 3.14.0)
 13 passed, 0 failed
 
 > python -m readonly_sql_mcp.audit_summary audit.log
-files: 1  events: 36  unreadable lines: 0
-tool calls: 30  ok 18, rejected 5, denied 3, rate_limited 3, timeout 1
+files: 1  events: 42  unreadable lines: 0
+tool calls: 36  ok 21, rejected 6, denied 4, rate_limited 4, timeout 1
 by token:
-  demo-admin      ok 10, rejected 5, timeout 1
+  demo-admin      ok 12, rejected 5, timeout 1
   demo-analyst    ok 4
-  demo-catalog    ok 3, rate_limited 3, denied 2
-  demo-support    ok 1, denied 1
+  demo-catalog    rate_limited 4, ok 3, denied 2
+  demo-support    ok 2, denied 2, rejected 1
 auth failures: 6  127.0.0.1 6
 ```
 
@@ -154,6 +181,7 @@ auth failures: 6  127.0.0.1 6
 | `run_select` | `sql`, optional `cursor` | `columns`, `rows`, `truncated`, `next_cursor`, `snapshot` |
 | `explain_query` | `sql` | `plan`: the query plan steps; the query does not run |
 | `sample_rows` | `table`, `n` (1-20, default 5) | the first `n` rows, masks applied |
+| `count_rows` | `table`, optional `where_equals` (column to value) | `count`; equality filters only |
 
 | Resource | Returns |
 |---|---|
@@ -172,8 +200,9 @@ auth failures: 6  127.0.0.1 6
 | - | Table allowlist | `backends.py` | the SQLite authorizer denies a read of any table outside the role, also inside views, CTEs and subqueries |
 | - | Column masks | `backends.py` | the SQLite authorizer turns a masked column into NULL, or refuses the query; partial masks read through a temporary view |
 | - | Expiry and revocation | `access.py` | 401 for an expired token or a token on the revocation list |
-| - | Rate limit | `access.py` | sliding one-minute window per token |
-| - | Audit log | `server.py` | one JSON line per tool call (token name, role, tool, SQL, outcome, ms, row count) and per failed login; the token is never written; the file rotates |
+| - | Rate limit | `access.py`, `ratestate.py` | sliding one-minute window per token, in memory or shared through a SQLite file |
+| - | Cost guard | `costguard.py` | refuses a full scan of a table with more rows than the limit, before the query runs |
+| - | Audit log | `audit.py` | one JSON line per tool call (token name, role, tool, SQL, outcome, ms, row count) and per failed login; the token is never written; the file rotates; each line holds the hash of the line before it |
 
 The tests attack layer 1 through the MCP tool, and attack layers 2-5 directly with the validator bypassed,
 so each layer is shown to hold on its own.
@@ -189,7 +218,8 @@ so a leaked copy of the file does not leak a token. `config/access.example.json`
     "admin":   {"tables": "*"},
     "analyst": {"tables": ["customers", "orders", "order_lines", "products", "order_totals"],
                 "masks": {"customers.name": "null"}, "rate_per_minute": 60},
-    "support": {"tables": ["customers", "orders"], "masks": {"customers.name": "last4"}},
+    "support": {"tables": ["customers", "orders"], "masks": {"customers.name": "last4"},
+                "max_scan_rows": 100},
     "catalog": {"tables": ["products"], "masks": {"products.unit_price": "deny"}, "rate_per_minute": 10}
   },
   "tokens": [
@@ -309,6 +339,73 @@ word in statement position is still blocked. The rule is narrow on purpose:
 
 SQLite itself does not parse some keywords after a dot (`t.set` is a syntax error there; quote it as `t."set"`).
 
+## Shared rate limits
+
+Set `SQLMCP_RATE_STATE` to the path of a SQLite file (default: not set, so each process counts in memory as
+before). All server processes on one host that use the same file share one budget per token.
+
+- Each allowed call adds one row (token name, time). A call is allowed when the token has fewer rows than its
+  limit in the last 60 seconds: the same sliding window as the in-memory limiter.
+- Each check runs in one write transaction (`BEGIN IMMEDIATE`) in WAL mode, so two processes cannot both take
+  the last free slot. A test starts two processes that each try 10 calls with a limit of 10; exactly 10 pass.
+- Each check deletes rows older than 60 seconds, so the file stays small.
+- Fail closed: if the file is not a SQLite database, the server does not start. If it goes bad later, every
+  call of a rate-limited token is refused with "Rate limit: the shared rate state cannot be read; the call is
+  refused". A token with no limit does not touch the file.
+- The times are wall-clock times (`time.time`), so all processes must run on one host. A network file system
+  is not supported: SQLite locks are not reliable there.
+
+## Query cost guard
+
+Set `SQLMCP_MAX_SCAN_ROWS=N` (default `0`, off), or give a role `"max_scan_rows": N`. The role value wins;
+`0` in a role turns the guard off for that role. Before `run_select` or `count_rows` runs a query, the server
+compiles it with `EXPLAIN` (the query does not run) and finds each table that the query reads from start to
+end without an index. If one of those tables has more than N rows, the call fails with
+`Query rejected: full scan of <table>`.
+
+- A search by key or index passes, and so does a scan of a covering index.
+- `LIMIT` does not help: `SELECT * FROM big LIMIT 1` is still a full scan in the plan and is refused.
+- Aliases, views, CTEs, subqueries and `UNION` cannot hide a scan. The guard reads the bytecode of `EXPLAIN`
+  and maps each table cursor to its real table through its root page. It does not read the text of
+  `EXPLAIN QUERY PLAN`, because that text shows the alias (`SCAN o`), not the table name.
+- Row counts are kept for 60 seconds per table.
+- The query compiles with the role's allowlist and masks first, so a forbidden table fails with the usual
+  "Access denied" message. The guard only names a table that the role may read.
+- The guard is SQLite only. With a limit set, the SQL Server backend refuses every query (it fails closed).
+
+## count_rows
+
+`count_rows(table, where_equals)` returns `{"count": n}`. `where_equals` is optional and maps column names
+to values; a row counts when every listed column equals its value (`null` matches NULL).
+
+- The table must be allowed for the role. An unknown table and a forbidden table give the same error.
+- Each column name must match a column of the table (any case). The server writes the real name from the
+  schema, quoted; the values are bound parameters, so neither can carry SQL.
+- A masked column (`null`, `deny` or a partial mask) cannot be a filter: "Access denied: a masked column
+  cannot be used in where_equals: <column>". A filter on it would let a caller test guesses.
+- Values must be text, a number or `null`. The cost guard applies.
+- The audit line holds the table and the filter column names, not the filter values.
+
+## Audit hash chain
+
+Each audit line has `prev`: the SHA-256 (hex) of the bytes of the line before it, without the line end. The
+first line of a new log has 64 zeros. After a rotation, the first line of the new file holds the hash of the
+last line of the old file, and a restart continues the chain from the last line on disk. Check a log and its
+rotated files:
+
+```
+.venv\Scripts\python -m readonly_sql_mcp.audit_summary --verify audit.log
+```
+
+It exits 0 and prints `OK <n> chained lines in <m> file(s)`, or exits 1 and prints the first line that does
+not match. An edited, deleted or added line breaks the chain at the line after it. A log written before this
+version has no `prev`: it verifies as `unchained` (exit 0 with a note). New lines after an upgrade link to the
+last old line.
+
+The chain shows changes inside the log. It does not show the removal of lines at the end of the newest file,
+and a person who can write the file can also write a new, valid chain. Copy the log to another system (or
+store the newest `prev` value elsewhere) when that matters. One audit file must have one writer process.
+
 ## Self-check after an upgrade
 
 The allowlist and masks rely on SQLite reporting every read to the authorizer. After you change the Python or
@@ -343,6 +440,8 @@ and the five most common errors.
 | `SQLMCP_ACCESS_FILE` | (none) | access file with roles and token hashes; when set, `SQLMCP_TOKEN` is not used |
 | `SQLMCP_REVOKED_FILE` | (none) | text file of revoked token names, one per line |
 | `SQLMCP_PAGE_CACHE_ROWS` | `0` (off) | rows kept per query for stable pages |
+| `SQLMCP_RATE_STATE` | (none: in memory) | SQLite file for rate limits shared by processes on one host |
+| `SQLMCP_MAX_SCAN_ROWS` | `0` (off) | cost guard: refuse a full scan of a table with more rows; a role's `max_scan_rows` wins |
 | `SQLMCP_TOKEN` | (required without an access file) | one full-access bearer token, 16+ characters |
 | `SQLMCP_RATE_PER_MINUTE` | `0` (no limit) | default calls per minute per token, when the role or token sets none |
 | `SQLMCP_DB_URL` | `sqlite:///data/demo.db` | backend URL |
@@ -373,7 +472,7 @@ available for SQL Server.
   rules: one statement, no comments, first word `SELECT` or `WITH`, no forbidden keyword. It prefers a false
   reject over a false accept. `REPLACE(...)` the string function is allowed; `REPLACE` the statement is not.
   See [Keyword precision](#keyword-precision) for names after a dot.
-- The backend is a small class with three methods. Add a backend by writing one class and a URL prefix in
+- The backend is a small class with a few methods. Add a backend by writing one class and a URL prefix in
   `make_backend`.
 - Transport is stateless streamable HTTP with JSON responses, which suits a load balancer or an API gateway.
 - Built on the official `mcp` Python SDK 2.x (`mcp.server.mcpserver.MCPServer`).
@@ -387,15 +486,20 @@ available for SQL Server.
 ## Limits
 
 - Tokens are static bearer secrets with an optional expiry. There is no OAuth.
-- Rate limits are in memory, per process. Several server processes each count on their own.
+- Shared rate limits work for processes on one host only. Without `SQLMCP_RATE_STATE`, each process counts
+  on its own.
 - Allowlists and masks are enforced only on SQLite.
 - A partially masked column cannot be filtered, sorted, grouped or joined on, and a view in the database file
   that reads it is refused for that role. The check on those clauses reads column names in the SQL text, so it
   also refuses some harmless queries.
 - Page snapshots live in the memory of one process and are lost on a restart. Past `SQLMCP_PAGE_CACHE_ROWS`
   rows, pages run the query again.
-- A read can still be expensive. Row limits and timeouts bound cost. Masks protect the columns you list,
+- A read can still be expensive: the cost guard sees full table scans only, not a costly join, sort or
+  recursive CTE. Row limits and timeouts bound the rest. The row count for the guard is a `count(*)`, which
+  is itself a scan on a very large table (once per 60 seconds per table). Masks protect the columns you list,
   and no others; also restrict what the database login can see.
+- The audit hash chain does not show lines cut from the end of the newest file, and it needs one writer
+  process per audit file.
 - The SQL Server backend is not covered by the automated tests.
 - No TLS in the server. Run it behind a TLS proxy outside localhost.
 

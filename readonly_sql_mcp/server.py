@@ -5,8 +5,6 @@ import contextvars
 import hashlib
 import hmac
 import json
-import logging
-import logging.handlers
 import os
 import secrets
 import time
@@ -17,8 +15,11 @@ from mcp.server.mcpserver import MCPServer  # pip install mcp
 from mcp.server.mcpserver.exceptions import ToolError
 
 from .access import FULL_ACCESS, Principal, RateLimiter, RevocationList, TokenStore
+from .audit import AuditLog  # noqa: F401  (kept importable from server)
 from .backends import AccessDenied, BackendError, QueryTimeout, make_backend
+from .costguard import CostGuard, scan_limit
 from .pagecache import PageCache, SnapshotExpired
+from .ratestate import RateStateError, SharedRateLimiter
 from .validator import QueryRejected, validate_select
 
 MIN_TOKEN_LENGTH = 16
@@ -35,6 +36,8 @@ class Settings:
     access_file: str = ""
     revoked_file: str = ""
     rate_per_minute: int = 0
+    rate_state: str = ""  # SQLite file for rate limits shared by processes; "" = in memory
+    max_scan_rows: int = 0  # cost guard: 0 = off
     page_cache_rows: int = 0  # 0 = off: each page runs the query again
     max_rows: int = 200
     timeout_s: float = 5.0
@@ -54,6 +57,8 @@ class Settings:
             revoked_file=env.get("SQLMCP_REVOKED_FILE", ""),
             page_cache_rows=int(env.get("SQLMCP_PAGE_CACHE_ROWS", cls.page_cache_rows)),
             rate_per_minute=int(env.get("SQLMCP_RATE_PER_MINUTE", cls.rate_per_minute)),
+            rate_state=env.get("SQLMCP_RATE_STATE", ""),
+            max_scan_rows=int(env.get("SQLMCP_MAX_SCAN_ROWS", cls.max_scan_rows)),
             max_rows=int(env.get("SQLMCP_MAX_ROWS", cls.max_rows)),
             timeout_s=float(env.get("SQLMCP_TIMEOUT_S", cls.timeout_s)),
             audit_path=env.get("SQLMCP_AUDIT_LOG", cls.audit_path),
@@ -62,37 +67,6 @@ class Settings:
             host=env.get("SQLMCP_HOST", cls.host),
             port=int(env.get("SQLMCP_PORT", cls.port)),
         )
-
-
-# ----------------------------------------------------------- audit log
-
-class AuditLog:
-    """Append one JSON line per event. Never log the token itself.
-
-    The file rotates at max_bytes and keeps `backups` old files
-    (audit.log.1 is the newest old file). max_bytes=0 turns rotation off.
-    """
-
-    def __init__(self, path, max_bytes=5_000_000, backups=5):
-        self.logger = logging.getLogger(f"sqlmcp.audit.{Path(path).resolve()}")
-        self.logger.setLevel(logging.INFO)
-        self.logger.propagate = False
-        if not self.logger.handlers:
-            handler = logging.handlers.RotatingFileHandler(
-                path, maxBytes=max_bytes, backupCount=backups, encoding="utf-8")
-            handler.setFormatter(logging.Formatter("%(message)s"))
-            self.logger.addHandler(handler)
-
-    def write(self, **event):
-        event = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **event}
-        self.logger.info(json.dumps(event, default=str))
-        for h in self.logger.handlers:
-            h.flush()
-
-    def close(self):
-        for h in list(self.logger.handlers):
-            h.close()
-            self.logger.removeHandler(h)
 
 
 # --------------------------------------------------------- bearer auth
@@ -193,7 +167,8 @@ class RateLimited(RuntimeError):
     pass
 
 
-def build_server(settings, backend=None, principal=_LOCAL, limiter=None, page_cache=None):
+def build_server(settings, backend=None, principal=_LOCAL, limiter=None, page_cache=None,
+                 cost_guard=None):
     """Create the MCPServer and register the tools.
 
     `principal` is the caller used when no HTTP request carries one, as with
@@ -202,7 +177,9 @@ def build_server(settings, backend=None, principal=_LOCAL, limiter=None, page_ca
     """
     backend = backend or make_backend(settings.db_url)
     audit = AuditLog(settings.audit_path, settings.audit_max_bytes, settings.audit_backups)
-    limiter = limiter or RateLimiter()
+    if limiter is None:
+        limiter = SharedRateLimiter(settings.rate_state) if settings.rate_state else RateLimiter()
+    guard = cost_guard or CostGuard(backend)
     cursors = CursorCodec()
     if page_cache is None and settings.page_cache_rows > 0:
         page_cache = PageCache(settings.page_cache_rows)
@@ -210,7 +187,8 @@ def build_server(settings, backend=None, principal=_LOCAL, limiter=None, page_ca
         name="readonly-sql",
         instructions=(
             "Read-only SQL access. Read schema://summary or call list_tables and describe_table, "
-            "then sample_rows or run_select with one SELECT statement. Use explain_query to see "
+            "then sample_rows, count_rows, or run_select with one SELECT statement. Use "
+            "explain_query to see "
             f"a plan without running the query. Results stop at {settings.max_rows} rows; pass "
             "next_cursor back as cursor to get the next page."),
     )
@@ -226,7 +204,12 @@ def build_server(settings, backend=None, principal=_LOCAL, limiter=None, page_ca
         ident = {"token": who.name, "role": who.role}
         start = time.monotonic()
         try:
-            if not limiter.allow(who):
+            try:
+                allowed = limiter.allow(who)
+            except RateStateError:  # fail closed: no count, no call
+                raise RateLimited("the shared rate state cannot be read; the call is refused") \
+                    from None
+            if not allowed:
                 raise RateLimited(f"more than {who.rate_per_minute} calls per minute for this token")
             result = fn(who)
         except RateLimited as exc:
@@ -255,6 +238,10 @@ def build_server(settings, backend=None, principal=_LOCAL, limiter=None, page_ca
             if name.lower() == str(table).lower() and who.policy.allows_table(name):
                 return name
         raise AccessDenied(f"unknown table or not allowed for role {who.role!r}: {table}")
+
+    def check_cost(who, sql, params=()):
+        guard.check(sql, scan_limit(who, settings.max_scan_rows), settings.timeout_s,
+                    policy=who.policy, params=params)
 
     def describe(who, table):
         name = allowed_table(who, table)
@@ -287,6 +274,7 @@ def build_server(settings, backend=None, principal=_LOCAL, limiter=None, page_ca
         """
         def run(who):
             clean = validate_select(sql)
+            check_cost(who, clean)
             offset, snap = cursors.decode_page(cursor, sql, who) if cursor else (0, None)
             if snap:
                 page = cached_page(who, offset, snap)
@@ -353,6 +341,39 @@ def build_server(settings, backend=None, principal=_LOCAL, limiter=None, page_ca
             return backend.run_select(f"SELECT * FROM {backend.quote_table(name)}", limit,
                                       settings.timeout_s, policy=who.policy)
         return audited("sample_rows", {"table": table, "n": n}, run)
+
+    @mcp.tool()
+    def count_rows(table: str, where_equals: dict | None = None) -> dict:
+        """Count the rows of one table. where_equals maps column names to values;
+        a row counts when every listed column equals its value (null matches null)."""
+        def run(who):
+            name = allowed_table(who, table)
+            columns = {c["column"].lower(): c["column"] for c in backend.describe_table(name)}
+            terms, params = [], []
+            for key, value in (where_equals or {}).items():
+                col = columns.get(str(key).lower())
+                if col is None:
+                    raise QueryRejected(f"unknown column in where_equals: {key}")
+                if who.policy.masks.get((name.lower(), col.lower())):
+                    raise AccessDenied(f"a masked column cannot be used in where_equals: {col}")
+                if not (value is None or isinstance(value, (str, int, float))):
+                    raise QueryRejected(f"where_equals value for {col} must be text, a number "
+                                        "or null")
+                # The name comes from the schema and is quoted; the value is a bound parameter.
+                if value is None:
+                    terms.append(f"{backend.quote_column(col)} IS NULL")
+                else:
+                    terms.append(f"{backend.quote_column(col)} = ?")
+                    params.append(value)
+            sql = f"SELECT count(*) FROM {backend.quote_table(name)}"
+            if terms:
+                sql += " WHERE " + " AND ".join(terms)
+            check_cost(who, sql, params)
+            result = backend.run_select(sql, 1, settings.timeout_s, policy=who.policy,
+                                        params=params)
+            return {"count": result["rows"][0][0]}
+        detail = {"table": table, "filter": sorted(map(str, where_equals or {}))}
+        return audited("count_rows", detail, run)
 
     @mcp.resource("schema://summary", name="schema-summary", mime_type="application/json",
                   description="Every table this token may read, with columns, types and masks.")

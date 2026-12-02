@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import secrets
+import shutil
 import socket
 import sqlite3
 import tempfile
@@ -179,22 +180,59 @@ async def run_round2(url, tokens, db):
             print(f"\n> {label} token: refused by the server (HTTP 401)")
 
 
+async def run_round3(url, url_b, tokens, audit, state_dir):
+    print("\n=== new in this round: count_rows, cost guard, shared rate limits, audit hash chain ===")
+    async with session(url, tokens["admin"]) as c:
+        show("[admin] count_rows orders where status = SHIPPED", await c.call_tool(
+            "count_rows", {"table": "orders", "where_equals": {"status": "SHIPPED"}}))
+    async with session(url, tokens["support"]) as c:
+        show("[support] count_rows filter on the masked customers.name", await c.call_tool(
+            "count_rows", {"table": "customers", "where_equals": {"name": "Acme Distribution"}}))
+        show("[support] cost guard (max_scan_rows 100): SELECT ... FROM orders o WHERE status = "
+             "'OPEN'", await c.call_tool("run_select", {
+                 "sql": "SELECT o.order_id FROM orders o WHERE o.status = 'OPEN'"}))
+        show("[support] cost guard: the same table by its key", await c.call_tool(
+            "run_select", {"sql": "SELECT order_id, status FROM orders WHERE order_id = 42"}))
+    print("\n> shared rate limits (SQLMCP_RATE_STATE): a second server on another port, same file")
+    async with session(url_b, tokens["catalog"]) as c:
+        res = await c.call_tool("list_tables")
+        print(f"   [catalog] on server B: {res.content[0].text if res.is_error else 'ok'}")
+    async with session(url_b, tokens["admin"]) as c:
+        res = await c.call_tool("list_tables")
+        print(f"   [admin] on server B: {'refused' if res.is_error else 'ok'}")
+    print(f"\n> python -m readonly_sql_mcp.audit_summary --verify {audit.name}")
+    print("  ", audit_summary.verify(audit)[1])
+    copy = Path(state_dir) / "audit-edited.log"
+    lines = audit.read_bytes().splitlines()
+    i = next(n for n, line in enumerate(lines) if b'"outcome": "ok"' in line)
+    lines[i] = lines[i].replace(b'"outcome": "ok"', b'"outcome": "denied"')
+    copy.write_bytes(b"\n".join(lines) + b"\n")
+    print(f"> the same check on a copy with line {i + 1} edited (ok -> denied)")
+    print("  ", audit_summary.verify(copy)[1])
+
+
 def main():
     for name in ("httpx2", "mcp", "uvicorn"):  # hide library logs; the audit log stays on
         logging.getLogger(name).setLevel(logging.ERROR)
     db = build(HERE / "data" / "demo.db")
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    ports = []
+    for _ in range(2):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            ports.append(s.getsockname()[1])
+    port = ports[0]
     audit = HERE / "audit.log"
     for old in HERE.glob("audit.log*"):
         old.unlink()
+    state_dir = tempfile.mkdtemp()  # the shared rate state file lives here until the end
     with tempfile.TemporaryDirectory() as tmp:
         access_file, revoked_file, tokens = make_access_file(tmp)
         settings = Settings(db_url=f"sqlite:///{db}", access_file=str(access_file), max_rows=5,
                             timeout_s=1.0, audit_path=str(audit), port=port,
-                            revoked_file=str(revoked_file), page_cache_rows=50)
+                            revoked_file=str(revoked_file), page_cache_rows=50,
+                            rate_state=str(Path(state_dir) / "rate.db"))
         server = start_server(settings)  # the server keeps the last revocation list it read
+        server_b = start_server(Settings(**{**settings.__dict__, "port": ports[1]}))
     url = f"http://127.0.0.1:{port}/mcp"
     print(f"server: {url}  (max_rows={settings.max_rows}, timeout={settings.timeout_s}s)")
 
@@ -208,6 +246,7 @@ def main():
 
     asyncio.run(run_features(url, tokens))
     asyncio.run(run_round2(url, tokens, db))
+    asyncio.run(run_round3(url, f"http://127.0.0.1:{ports[1]}/mcp", tokens, audit, state_dir))
     print("\n> python -m readonly_sql_mcp.selfcheck")
     selfcheck.main()
 
@@ -216,8 +255,9 @@ def main():
         print("  ", line)
     print(f"\n> python -m readonly_sql_mcp.audit_summary {audit.name}")
     print(audit_summary.render(audit_summary.summarize(audit)))
-    server.should_exit = True
+    server.should_exit = server_b.should_exit = True
     build(db)  # undo the demo INSERT: the same seed gives the same file
+    shutil.rmtree(state_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
